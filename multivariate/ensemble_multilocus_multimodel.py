@@ -3,18 +3,28 @@
 Multi-Locus Hierarchical Ensemble Epigenetic Age Clock — Multi-Model
 Canine Bisulfite Sequencing — Pellegrini Lab UCLA
 
-Same architecture as ensemble_multilocus.py but tests multiple models
-at each level and compares performance. Produces heatmaps per locus.
+Architecture: 3-level hierarchical ensemble with 5 model families.
+This script handles ONE locus per SGE array task (Level 1 + Level 2).
+After all tasks complete, run ensemble_genome_combine.py for Level 3.
+
+Fixes:
+  - load_loci tracks ALL selected positions per chrom (correct 500bp filter)
+  - MIN_OFFSET_SAMPLES=50 prevents bad strand collapsing intersection
+  - PYTHONUNBUFFERED output via flush=True
+  - Array job: one task per locus
 """
 
 import os
 import re
+import sys
 import argparse
 import warnings
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.colors as mcolors
+import sklearn.base
 from sklearn.model_selection import LeaveOneGroupOut
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 from sklearn.linear_model import Ridge, Lasso, ElasticNet
@@ -28,6 +38,8 @@ ORDERED_AGE            = "../methylation/ordered_age.tsv"
 CORR_FILE              = "../methylation/sorted_correlations.tsv"
 SEED                   = 42
 MIN_SAMPLES_PER_OFFSET = 30
+MIN_OFFSET_SAMPLES     = 50    # per-offset minimum for intersection
+MIN_STRAND_MEDIAN      = 100   # drop strand if median n < this (handles chr21 F-strand)
 MIN_DIST               = 500
 TOP_N_CPGS             = 10
 EPS                    = 1e-8
@@ -35,7 +47,6 @@ np.random.seed(SEED)
 
 # ─────────────────────────────────────────────
 # MODEL REGISTRY
-# Each model gets its own LOGO-CV run at every level
 # ─────────────────────────────────────────────
 def get_models():
     return {
@@ -51,7 +62,6 @@ def get_models():
     }
 
 def fit_predict(model, X_train, y_train, X_test):
-    """Fit on log1p(age), predict and back-transform."""
     model.fit(X_train, np.log1p(y_train))
     return np.clip(np.expm1(model.predict(X_test)), 0, None)
 
@@ -63,47 +73,68 @@ def get_dog_id(sample):
     return m.group(1) if m else sample
 
 def load_ages(path):
-    age_map = {}
-    with open(path) as f:
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                age_map[parts[0]] = float(parts[1])
+    df = pd.read_csv(path, sep="\t", header=None, names=["sample", "age"])
+    df["age"] = pd.to_numeric(df["age"], errors="coerce")
+    df = df.dropna()
+    age_map = dict(zip(df["sample"], df["age"]))
+    vals = list(age_map.values())
+    print(f"Loaded {len(age_map)} samples  "
+          f"(age range: {min(vals):.2f} to {max(vals):.1f} yrs)",
+          flush=True)
     return age_map
 
 def load_loci(corr_file, top_n, min_dist):
-    loci, last_chrom, last_pos = [], None, -10**9
+    """
+    Select top N loci by Spearman r.
+    Distance checked against ALL previously selected sites on same chrom.
+    """
+    loci = []
+    selected_by_chrom = {}
+
     with open(corr_file) as f:
         for line in f:
             parts = line.strip().split()
-            if not parts: continue
+            if not parts:
+                continue
             chrom, pos = parts[0].split(":")
             pos = int(pos)
             r   = float(parts[1])
-            if chrom == last_chrom and abs(pos - last_pos) < min_dist:
+
+            too_close = any(
+                abs(pos - prev) < min_dist
+                for prev in selected_by_chrom.get(chrom, [])
+            )
+            if too_close:
                 continue
+
+            if chrom not in selected_by_chrom:
+                selected_by_chrom[chrom] = []
+            selected_by_chrom[chrom].append(pos)
             loci.append((chrom, pos, r))
-            last_chrom, last_pos = chrom, pos
+
             if len(loci) >= top_n:
                 break
+
     return loci
 
-def load_kmer_file(path, age_map, loci):
-    target_set = {f"{c}:{p}" for c, p, _ in loci}
+def load_kmer_for_locus(path, age_map, chrom, pos):
+    """Load kmer data for a single locus only."""
+    target = f"{chrom}:{pos}"
     chunks = []
     for chunk in pd.read_csv(path, sep="\t", chunksize=500_000):
-        chunk["locus"] = chunk["chrom"].astype(str) + ":" + chunk["cpg_pos"].astype(str)
-        chunk = chunk[chunk["locus"].isin(target_set)]
+        chunk["locus"] = (chunk["chrom"].astype(str) + ":"
+                          + chunk["cpg_pos"].astype(str))
+        chunk = chunk[chunk["locus"] == target]
         chunk = chunk[chunk["sample"].str.startswith("DT")]
         chunk = chunk[chunk["sample"].isin(age_map)]
         if not chunk.empty:
             chunks.append(chunk)
-    df = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
-    print(f"  Retained {len(df):,} rows across {df['sample'].nunique()} samples")
-    return df
+    if not chunks:
+        return pd.DataFrame()
+    return pd.concat(chunks, ignore_index=True)
 
 # ─────────────────────────────────────────────
-# LEVEL 1 — per-offset, per-model
+# LEVEL 1 — per-offset features
 # ─────────────────────────────────────────────
 def build_offset_features(grp_df, prop_col, age_map, use_log):
     pivot = grp_df.pivot_table(
@@ -125,7 +156,6 @@ def build_offset_features(grp_df, prop_col, age_map, use_log):
     return X, y, samples
 
 def run_offset_logo_cv_multimodel(X, y, samples):
-    """Run LOGO-CV for all models at one offset. Returns dict of OOF preds."""
     groups   = np.array([get_dog_id(s) for s in samples])
     logo     = LeaveOneGroupOut()
     models   = get_models()
@@ -134,20 +164,16 @@ def run_offset_logo_cv_multimodel(X, y, samples):
 
     for train_idx, test_idx in logo.split(X, y, groups=groups):
         for name, model in models.items():
-            import sklearn.base
             m = sklearn.base.clone(model)
             oof_dict[name][test_idx] = fit_predict(
                 m, X[train_idx], y[train_idx], X[test_idx])
 
-    return oof_dict  # {model_name: oof_predictions array}
+    return oof_dict
 
 # ─────────────────────────────────────────────
 # HEATMAP
 # ─────────────────────────────────────────────
 def plot_heatmap(offset_results, model_name, metric, locus_label, output_dir):
-    """
-    2D heatmap: rows=strands, cols=offsets, color=MAE or r.
-    """
     strands = sorted({r["strand"] for r in offset_results})
     offsets = sorted({r["offset"] for r in offset_results})
 
@@ -155,14 +181,16 @@ def plot_heatmap(offset_results, model_name, metric, locus_label, output_dir):
     for r in offset_results:
         si = strands.index(r["strand"])
         oi = offsets.index(r["offset"])
-        grid[si, oi] = r[f"{metric}_{model_name}"]
+        val = r.get(f"{metric}_{model_name}")
+        if val is not None:
+            grid[si, oi] = val
 
-    fig, ax = plt.subplots(figsize=(max(10, len(offsets)*0.4), 2.5 + len(strands)*0.6))
-
-    cmap  = "RdYlGn_r" if metric == "mae" else "RdYlGn"
-    vmin  = np.nanmin(grid)
-    vmax  = np.nanmax(grid)
-    im    = ax.imshow(grid, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
+    fig, ax = plt.subplots(figsize=(max(10, len(offsets) * 0.4),
+                                    2.5 + len(strands) * 0.8))
+    cmap = "RdYlGn_r" if metric == "mae" else "RdYlGn"
+    vmin = np.nanmin(grid) if not np.all(np.isnan(grid)) else 0
+    vmax = np.nanmax(grid) if not np.all(np.isnan(grid)) else 1
+    im   = ax.imshow(grid, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
 
     ax.set_xticks(range(len(offsets)))
     ax.set_xticklabels([f"{o:+d}" for o in offsets], fontsize=7, rotation=90)
@@ -172,14 +200,12 @@ def plot_heatmap(offset_results, model_name, metric, locus_label, output_dir):
     ax.set_title(f"{locus_label} — {model_name} — {metric.upper()}")
     plt.colorbar(im, ax=ax)
     plt.tight_layout()
-
-    fname = os.path.join(output_dir,
-                         f"heatmap_{metric}_{model_name}.png")
-    plt.savefig(fname, dpi=120)
+    plt.savefig(os.path.join(output_dir,
+                f"heatmap_{metric}_{model_name}.png"), dpi=120)
     plt.close()
 
 # ─────────────────────────────────────────────
-# LEVEL 2 — locus meta-learner, per model
+# LEVEL 1 + 2 — one locus
 # ─────────────────────────────────────────────
 def run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
                        use_log, locus_output_dir):
@@ -188,7 +214,7 @@ def run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
 
     print(f"\n  {'─'*50}")
     print(f"  Locus: {locus_label}  ({'log' if use_log else 'linear'} props)")
-    print(f"  {'─'*50}")
+    print(f"  {'─'*50}", flush=True)
 
     strands = sorted(locus_df["strand"].unique())
     offsets = sorted(locus_df["offset"].unique())
@@ -198,10 +224,13 @@ def run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
         for offset in offsets:
             grp = locus_df[(locus_df["strand"] == strand) &
                            (locus_df["offset"] == offset)]
-            if grp.empty: continue
+            if grp.empty:
+                continue
 
-            X, y, samples = build_offset_features(grp, prop_col, age_map, use_log)
-            if X is None: continue
+            X, y, samples = build_offset_features(
+                grp, prop_col, age_map, use_log)
+            if X is None:
+                continue
 
             oof_dict = run_offset_logo_cv_multimodel(X, y, samples)
 
@@ -213,43 +242,75 @@ def run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
                 row[f"oof_{name}"]  = oof
                 row[f"mae_{name}"]  = mae
                 row[f"corr_{name}"] = corr
-                print(f"    {strand} offset={offset:+3d}  "
-                      f"n={len(samples):3d}  "
-                      f"{name}: MAE={mae:.3f}  r={corr:.3f}")
+                print(f"    {strand} offset={offset:+3d}  n={len(samples):3d}  "
+                      f"{name}: MAE={mae:.3f}  r={corr:.3f}", flush=True)
 
             offset_results.append(row)
 
     if not offset_results:
-        print(f"  No offsets passed filter for {locus_label}")
-        return None, None, None
+        print(f"  No offsets passed filter for {locus_label}", flush=True)
+        return False
 
-    # Heatmaps for each model × metric
+    # Save offset summary
+    summary_rows = []
+    for r in offset_results:
+        base = {"locus": locus_label, "strand": r["strand"],
+                "offset": r["offset"], "n": r["n"]}
+        for name in model_names:
+            base[f"mae_{name}"]  = r.get(f"mae_{name}")
+            base[f"corr_{name}"] = r.get(f"corr_{name}")
+        summary_rows.append(base)
+    pd.DataFrame(summary_rows).to_csv(
+        os.path.join(locus_output_dir, "offset_summary.csv"), index=False)
+
+    # Heatmaps
     for name in model_names:
         for metric in ("mae", "corr"):
             plot_heatmap(offset_results, name, metric,
                          locus_label, locus_output_dir)
 
-    # Per-model locus meta-learner
-    MIN_OFFSET_SAMPLES = 50
+    # Two-stage filter before computing sample intersection
+    # Stage 1: per-offset coverage filter
     good_offsets = [r for r in offset_results
                     if len(r["samples"]) >= MIN_OFFSET_SAMPLES]
     if not good_offsets:
         good_offsets = offset_results
+
+    # Stage 2: per-strand median filter
+    # Drops entire strands where median n is systematically low
+    # (e.g. chr21 F-strand has ~40 samples vs R-strand ~163)
+    strands_present = set(r["strand"] for r in good_offsets)
+    strand_medians = {}
+    for s in strands_present:
+        ns = [len(r["samples"]) for r in good_offsets if r["strand"] == s]
+        strand_medians[s] = float(np.median(ns))
+
+    good_strands = {s for s, med in strand_medians.items()
+                    if med >= MIN_STRAND_MEDIAN}
+    if not good_strands:
+        good_strands = {max(strand_medians, key=strand_medians.get)}
+
+    for s in strands_present - good_strands:
+        print(f"    Dropping strand {s} at {locus_label} "
+              f"(median n={strand_medians[s]:.0f} < {MIN_STRAND_MEDIAN})",
+              flush=True)
+
+    good_offsets = [r for r in good_offsets if r["strand"] in good_strands]
 
     sample_sets    = [set(r["samples"]) for r in good_offsets]
     common_samples = sorted(sample_sets[0].intersection(*sample_sets[1:]))
 
     if len(common_samples) < MIN_SAMPLES_PER_OFFSET:
         print(f"  Too few common samples ({len(common_samples)}) "
-              f"for locus meta-learner at {locus_label}")
-        return None, None, None
+              f"for locus meta-learner at {locus_label}", flush=True)
+        return False
 
-    meta_y      = np.array([age_map[s] for s in common_samples], dtype=np.float32)
+    meta_y      = np.array([age_map[s] for s in common_samples],
+                            dtype=np.float32)
     meta_groups = np.array([get_dog_id(s) for s in common_samples])
     logo        = LeaveOneGroupOut()
 
-    locus_oof_by_model = {}
-    print(f"\n  Locus meta-learners (n={len(common_samples)}):")
+    print(f"\n  Locus meta-learners (n={len(common_samples)}):", flush=True)
 
     for name in model_names:
         meta_X = np.column_stack([
@@ -259,164 +320,121 @@ def run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
         ])
 
         meta_oof = np.full(len(meta_y), np.nan, dtype=np.float32)
-        for train_idx, test_idx in logo.split(meta_X, meta_y, groups=meta_groups):
-            import sklearn.base
+        for train_idx, test_idx in logo.split(meta_X, meta_y,
+                                               groups=meta_groups):
             m = sklearn.base.clone(get_models()[name])
             meta_oof[test_idx] = fit_predict(
-                m, meta_X[train_idx], meta_y[train_idx], meta_X[test_idx])
+                m, meta_X[train_idx], meta_y[train_idx],
+                meta_X[test_idx])
 
         mae  = mean_absolute_error(meta_y, meta_oof)
+        mdae = float(np.median(np.abs(meta_oof - meta_y)))
         corr = np.corrcoef(meta_y, meta_oof)[0, 1]
         bias = (meta_oof - meta_y).mean()
-        print(f"    {name:12s}  MAE={mae:.3f}  r={corr:.3f}  bias={bias:.3f}")
-        locus_oof_by_model[name] = (common_samples, meta_oof)
+        print(f"    {name:12s}  MAE={mae:.3f}  MdAE={mdae:.3f}  "
+              f"r={corr:.3f}  bias={bias:.3f}", flush=True)
 
-    return common_samples, locus_oof_by_model, offset_results
-
-# ─────────────────────────────────────────────
-# LEVEL 3 — genome meta-learner, per model
-# ─────────────────────────────────────────────
-def run_genome_meta_learner(locus_results, age_map, output_dir):
-    model_names = list(get_models().keys())
-    all_samples = sorted(age_map.keys())
-
-    # Build per-model genome feature matrices
-    # locus_results: list of (locus_label, common_samples, locus_oof_by_model)
-    print(f"\n{'='*60}")
-    print(f"  GENOME META-LEARNER")
-    print(f"{'='*60}")
-
-    genome_results = {}
-    for model_name in model_names:
-        # Collect loci that have predictions for this model
-        valid_loci = [(label, cs, oof_by_model[model_name])
-                      for label, cs, oof_by_model in locus_results
-                      if oof_by_model is not None and model_name in oof_by_model]
-
-        if len(valid_loci) < 2:
-            print(f"  {model_name}: insufficient loci, skipping")
-            continue
-
-        # Union of all samples across loci
-        all_s = sorted({s for _, cs, _ in valid_loci for s in cs})
-        genome_y      = np.array([age_map[s] for s in all_s], dtype=np.float32)
-        genome_groups = np.array([get_dog_id(s) for s in all_s])
-
-        # Feature matrix: one column per locus (NaN-fill missing)
-        genome_X = np.full((len(all_s), len(valid_loci)), np.nan, dtype=np.float32)
-        for j, (_, cs, (_, locus_oof)) in enumerate(valid_loci):
-            idx_map = {s: i for i, s in enumerate(cs)}
-            for i, s in enumerate(all_s):
-                if s in idx_map:
-                    genome_X[i, j] = locus_oof[idx_map[s]]
-
-        # Drop samples with any NaN locus prediction
-        mask = ~np.isnan(genome_X).any(axis=1)
-        genome_X      = genome_X[mask]
-        genome_y      = genome_y[mask]
-        genome_groups = genome_groups[mask]
-        common_s      = [all_s[i] for i in range(len(all_s)) if mask[i]]
-
-        logo     = LeaveOneGroupOut()
-        oof_pred = np.full(len(genome_y), np.nan, dtype=np.float32)
-        for train_idx, test_idx in logo.split(genome_X, genome_y, groups=genome_groups):
-            import sklearn.base
-            m = sklearn.base.clone(get_models()[model_name])
-            oof_pred[test_idx] = fit_predict(
-                m, genome_X[train_idx], genome_y[train_idx], genome_X[test_idx])
-
-        mae  = mean_absolute_error(genome_y, oof_pred)
-        corr = np.corrcoef(genome_y, oof_pred)[0, 1]
-        bias = (oof_pred - genome_y).mean()
-        print(f"  {model_name:12s}  MAE={mae:.3f}  r={corr:.3f}  "
-              f"bias={bias:.3f}  n={len(genome_y)}")
-        genome_results[model_name] = {
-            "mae": mae, "corr": corr, "bias": bias,
-            "n": len(genome_y), "samples": common_s,
-            "true": genome_y, "pred": oof_pred
-        }
-
-        # Save predictions
+        # Save per-locus predictions for genome combiner
         pd.DataFrame({
-            "sample": common_s,
-            "true_age": genome_y,
-            "pred_age": oof_pred
-        }).to_csv(os.path.join(output_dir,
-                  f"predictions_genome_{model_name}.csv"), index=False)
+            "sample":    common_samples,
+            "true_age":  meta_y,
+            "pred_age":  meta_oof,
+            "error":     meta_oof - meta_y,
+            "abs_error": np.abs(meta_oof - meta_y),
+            "locus":     locus_label,
+            "model":     name,
+            "mae":       mae,
+            "mdae":      mdae,
+            "corr":      corr,
+            "bias":      bias,
+            "n":         len(common_samples)
+        }).to_csv(os.path.join(locus_output_dir,
+                               f"predictions_{name}.csv"), index=False)
 
-    # Summary table
-    print(f"\n{'='*60}")
-    print(f"  FINAL SUMMARY — all models")
-    print(f"{'='*60}")
-    rows = []
-    for name, res in genome_results.items():
-        print(f"  {name:12s}  MAE={res['mae']:.3f}  "
-              f"r={res['corr']:.3f}  n={res['n']}")
-        rows.append({"model": name, "MAE": res["mae"],
-                     "r": res["corr"], "bias": res["bias"], "n": res["n"]})
-
-    pd.DataFrame(rows).to_csv(
-        os.path.join(output_dir, "model_comparison.csv"), index=False)
-    return genome_results
+    print(f"\n  Done: {locus_label}", flush=True)
+    return True
 
 # ─────────────────────────────────────────────
-# MAIN
+# MAIN — one locus per SGE task
 # ─────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kmer_file",  default="../methylation/combined_kmer_props.tsv")
-    parser.add_argument("--top_n",      type=int, default=TOP_N_CPGS)
-    parser.add_argument("--use_log",    action="store_true")
+    parser.add_argument("--kmer_file",
+                        default="../methylation/combined_kmer_props.tsv")
+    parser.add_argument("--top_n",    type=int, default=TOP_N_CPGS)
+    parser.add_argument("--use_log",  action="store_true")
+    parser.add_argument("--run_dir",  default=None,
+                        help="Shared run directory (all tasks write here)")
+    parser.add_argument("--task_id",  type=int, default=None,
+                        help="1-based locus index (SGE_TASK_ID). "
+                             "If None, runs all loci sequentially.")
     args = parser.parse_args()
 
-    timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
-    import subprocess
-    job_id = os.environ.get("JOB_ID", "local")
-    run_dir = f"runs/ensemble_multimodel_{timestamp}_job{job_id}"
+    # Determine run directory — shared across all array tasks
+    if args.run_dir:
+        run_dir = args.run_dir
+    else:
+        timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
+        job_id    = os.environ.get("JOB_ID", "local")
+        run_dir   = f"runs/ensemble_multimodel_{timestamp}_job{job_id}"
     os.makedirs(run_dir, exist_ok=True)
 
-    print("=== Multi-Model Hierarchical Ensemble Clock ===")
-    print(f"  Kmer file : {args.kmer_file}")
-    print(f"  Top N loci: {args.top_n}")
-    print(f"  Output dir: {run_dir}")
+    # Task ID from SGE or argument
+    task_id = args.task_id
+    if task_id is None:
+        task_id = int(os.environ.get("SGE_TASK_ID", 0))
 
     age_map = load_ages(ORDERED_AGE)
-    print(f"\nLoaded {len(age_map)} samples  "
-          f"(age range: {min(age_map.values()):.2f} to {max(age_map.values()):.1f} yrs)")
 
     loci = load_loci(CORR_FILE, args.top_n, MIN_DIST)
-    print(f"\nSelected {len(loci)} loci:")
-    for c, p, r in loci:
-        print(f"  {c}:{p:<12d}  r={r:.4f}")
+
+    # Save selected loci on task 1 only
+    if task_id <= 1:
+        loci_df = pd.DataFrame([
+            {"chrom": c, "pos": p, "correlation": r}
+            for c, p, r in loci])
+        loci_df.to_csv(os.path.join(run_dir, "selected_loci.csv"),
+                       index=False)
+        print(f"\nSelected {len(loci)} loci (min distance {MIN_DIST} bp):")
+        for c, p, r in loci:
+            print(f"  {c}:{p:<12d}  r={r:.4f}")
+        print(flush=True)
+
+    # Determine which locus this task handles
+    if task_id > 0:
+        # SGE array mode: task_id is 1-based index into loci list
+        if task_id > len(loci):
+            print(f"Task {task_id} > n_loci {len(loci)}, nothing to do.")
+            return
+        loci_to_run = [loci[task_id - 1]]
+        print(f"\n=== Task {task_id}/{len(loci)}: "
+              f"{loci_to_run[0][0]}:{loci_to_run[0][1]} ===", flush=True)
+    else:
+        # Sequential mode: run all
+        loci_to_run = loci
 
     prop_col = "proportion"
-    print(f"\nReading {args.kmer_file} ...")
-    df = load_kmer_file(args.kmer_file, age_map, loci)
-
-    locus_results = []
-    for chrom, pos, r_val in loci:
-        locus_label  = f"{chrom}:{pos}"
-        locus_df     = df[df["locus"] == locus_label].copy()
-        locus_out    = os.path.join(run_dir, locus_label.replace(":", "_"))
+    for chrom, pos, r_val in loci_to_run:
+        locus_label = f"{chrom}:{pos}"
+        print(f"\nLoading kmer data for {locus_label} ...", flush=True)
+        locus_df = load_kmer_for_locus(
+            args.kmer_file, age_map, chrom, pos)
 
         if locus_df.empty:
-            print(f"\n  No data for {locus_label}, skipping.")
+            print(f"  No data for {locus_label}, skipping.", flush=True)
             continue
 
-        common_samples, locus_oof_by_model, offset_results = run_locus_pipeline(
-            locus_df, prop_col, age_map, locus_label, args.use_log, locus_out)
+        print(f"  {len(locus_df):,} rows, "
+              f"{locus_df['sample'].nunique()} samples", flush=True)
 
-        if common_samples is None:
-            continue
+        locus_out = os.path.join(run_dir,
+                                 locus_label.replace(":", "_"))
+        run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
+                           args.use_log, locus_out)
 
-        locus_results.append((locus_label, common_samples, locus_oof_by_model))
+    print(f"\nTask {task_id} complete.", flush=True)
 
-    genome_results = run_genome_meta_learner(locus_results, age_map, run_dir)
-
-    print(f"\nOutputs saved to: {run_dir}/")
-    print("  model_comparison.csv")
-    print("  predictions_genome_<model>.csv")
-    print("  <locus>/ — heatmaps and offset summaries per locus")
 
 if __name__ == "__main__":
     main()
+

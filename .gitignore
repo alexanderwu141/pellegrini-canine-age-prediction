@@ -1,0 +1,13 @@
+*.bam
+*.bai
+*.CGmap
+*.CGmap.gz
+*.tsv
+__pycache__/
+*.pyc
+logs/
+multivariate_output/
+*.err
+*.log
+*.png
+*.csv
