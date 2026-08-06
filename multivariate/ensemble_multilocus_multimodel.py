@@ -35,7 +35,7 @@ warnings.filterwarnings("ignore")
 # CONFIG
 # ─────────────────────────────────────────────
 ORDERED_AGE            = "../methylation/ordered_age.tsv"
-CORR_FILE              = "../methylation/sorted_correlations.tsv"
+CORR_FILE              = "../methylation/sorted_correlations_rubbi.tsv"
 SEED                   = 42
 MIN_SAMPLES_PER_OFFSET = 30
 MIN_OFFSET_SAMPLES     = 50    # per-offset minimum for intersection
@@ -327,6 +327,7 @@ def run_locus_pipeline(locus_df, prop_col, age_map, locus_label,
                 m, meta_X[train_idx], meta_y[train_idx],
                 meta_X[test_idx])
 
+        meta_oof = np.clip(meta_oof, 0, 25).astype(np.float32)
         mae  = mean_absolute_error(meta_y, meta_oof)
         mdae = float(np.median(np.abs(meta_oof - meta_y)))
         corr = np.corrcoef(meta_y, meta_oof)[0, 1]
