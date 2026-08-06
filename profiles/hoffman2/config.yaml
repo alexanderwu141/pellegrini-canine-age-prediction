@@ -21,7 +21,7 @@ cluster-generic-submit-cmd: >-
   -j y
   -N smk_{rule}
   -pe shared {threads}
-  -l h_rt=$(printf '%02d:%02d:00' $((${resources.runtime}/60)) $((${resources.runtime}%60)))
+  -l h_rt=$(printf '%02d:%02d:00' $(({resources.runtime}/60)) $(({resources.runtime}%60)))
   -l h_data={resources.mem_mb}M
   -o logs/cluster/{rule}_{wildcards}.log
 
