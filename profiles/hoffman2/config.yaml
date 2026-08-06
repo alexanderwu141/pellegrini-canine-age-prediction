@@ -48,4 +48,4 @@ keep-going: false
 printshellcmds: true
 
 # Use conda environments defined by the `conda:` directive in each rule
-use-conda: true
+use-conda: false

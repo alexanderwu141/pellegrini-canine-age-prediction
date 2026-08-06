@@ -33,9 +33,6 @@ top_n_loci: 10      # loci used in hierarchical ensemble (must match CORR_FILE)
 min_dist:   500     # minimum inter-locus distance (bp) when selecting loci
 use_log:    true    # pass --use_log to ensemble_multilocus_multimodel.py
 
-# ── Conda environment ─────────────────────────────────────────────────────────
-conda_env: agenet   # conda environment with pysam, sklearn, pandas, matplotlib
-
 # ── SGE resource budgets ──────────────────────────────────────────────────────
 # mem_mb  : h_data per slot (MB)
 # runtime : h_rt wall-clock string (HH:MM:SS)

@@ -115,9 +115,11 @@ rule kmer_extraction:
     resources:
         mem_mb  = config["kmer_extraction"]["mem_mb"],
         runtime = config["kmer_extraction"]["runtime"],
-    conda: config["conda_env"]
     shell:
         """
+        source /u/local/Modules/default/init/bash
+        module load conda
+        source activate agenet
         mkdir -p $(dirname {output.tsv}) logs/kmer_extraction
         python scripts/bam_target_cpg_kmers.py \
             {input.bam} \
@@ -149,9 +151,11 @@ rule kmer_proportions:
     resources:
         mem_mb  = config["kmer_proportions"]["mem_mb"],
         runtime = config["kmer_proportions"]["runtime"],
-    conda: config["conda_env"]
     shell:
         """
+        source /u/local/Modules/default/init/bash
+        module load conda
+        source activate agenet
         mkdir -p $(dirname {output.props}) logs/kmer_proportions
         python scripts/kmer_counts_to_proportions.py \
             {input.tsv} \
@@ -190,9 +194,11 @@ rule combine_props:
     resources:
         mem_mb  = config["combine_props"]["mem_mb"],
         runtime = config["combine_props"]["runtime"],
-    conda: config["conda_env"]
     shell:
         """
+        source /u/local/Modules/default/init/bash
+        module load conda
+        source activate agenet
         mkdir -p $(dirname {output.combined}) logs/combine_props
         python scripts/combine_kmer_props_streaming.py \
             --runs_dir {params.props_dir} \
@@ -237,9 +243,11 @@ rule ensemble_locus:
     resources:
         mem_mb  = config["ensemble_locus"]["mem_mb"],
         runtime = config["ensemble_locus"]["runtime"],
-    conda: config["conda_env"]
     shell:
         """
+        source /u/local/Modules/default/init/bash
+        module load conda
+        source activate agenet
         mkdir -p {params.locus_dir} logs/ensemble_locus
         export OMP_NUM_THREADS=2
         export MKL_NUM_THREADS=2
@@ -294,9 +302,11 @@ rule ensemble_genome_combine:
     resources:
         mem_mb  = config["ensemble_genome_combine"]["mem_mb"],
         runtime = config["ensemble_genome_combine"]["runtime"],
-    conda: config["conda_env"]
     shell:
         """
+        source /u/local/Modules/default/init/bash
+        module load conda
+        source activate agenet
         mkdir -p logs/ensemble_genome_combine
         export PYTHONUNBUFFERED=1
         cd multivariate
