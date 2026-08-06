@@ -10,8 +10,8 @@ kmer_props_dir: cpg-kmer-props      # step 2 output
 methylation_dir: methylation        # age file, correlations, combined props
 
 # ── Key input files ───────────────────────────────────────────────────────────
-# sorted_correlations.tsv is produced by an independent dataset (pre-existing)
-sorted_correlations: methylation/sorted_correlations.tsv
+# sorted_correlations_rubbi.tsv is produced by an independent dataset (pre-existing)
+sorted_correlations: methylation/sorted_correlations_rubbi.tsv
 ordered_age:         methylation/ordered_age.tsv
 
 # Step 3 output — large combined TSV used by the ensemble
@@ -25,8 +25,8 @@ run_dir: runs/ensemble_multimodel
 # ── K-mer parameters ─────────────────────────────────────────────────────────
 k:          31      # k-mer length (31 = main run, 2 = dinucleotide control)
 top_n_cpg:  500     # number of target CpGs passed to bam_target_cpg_kmers.py
-min_offset: -2      # leftmost offset around each CpG
-max_offset:  2      # rightmost offset around each CpG
+min_offset: -15      # leftmost offset around each CpG
+max_offset:  15      # rightmost offset around each CpG
 
 # ── Ensemble parameters ───────────────────────────────────────────────────────
 top_n_loci: 10      # loci used in hierarchical ensemble (must match CORR_FILE)
@@ -43,25 +43,25 @@ conda_env: agenet   # conda environment with pysam, sklearn, pandas, matplotlib
 
 kmer_extraction:
     mem_mb:  8000
-    runtime: "4:00:00"
+    runtime: 240
     slots:   1
 
 kmer_proportions:
     mem_mb:  4000
-    runtime: "1:00:00"
+    runtime: 60
     slots:   1
 
 combine_props:
     mem_mb:  64000      # streaming version is memory-efficient but allow headroom
-    runtime: "8:00:00"
+    runtime: 480
     slots:   4
 
 ensemble_locus:
     mem_mb:  32000
-    runtime: "24:00:00"
+    runtime: 1440
     slots:   4
 
 ensemble_genome_combine:
     mem_mb:  32000
-    runtime: "4:00:00"
+    runtime: 240
     slots:   4
