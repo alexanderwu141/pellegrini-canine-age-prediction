@@ -40,25 +40,25 @@ use_log:    true    # pass --use_log to ensemble_multilocus_multimodel.py
 
 kmer_extraction:
     mem_mb:  8000
-    runtime: 240
+    runtime: "4:00:00"
     slots:   1
 
 kmer_proportions:
     mem_mb:  4000
-    runtime: 60
+    runtime: "2:00:00"
     slots:   1
 
 combine_props:
     mem_mb:  64000      # streaming version is memory-efficient but allow headroom
-    runtime: 480
+    runtime: "24:00:00"
     slots:   4
 
 ensemble_locus:
     mem_mb:  32000
-    runtime: 1440
+    runtime: "24:00:00"
     slots:   4
 
 ensemble_genome_combine:
     mem_mb:  32000
-    runtime: 240
+    runtime: "1:00:00"
     slots:   4
