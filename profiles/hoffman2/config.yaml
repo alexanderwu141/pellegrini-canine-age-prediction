@@ -21,14 +21,15 @@ cluster-generic-submit-cmd: >-
   -j y
   -N smk_{rule}
   -pe shared {threads}
-  -l h_rt={resources.runtime}
+  -l h_rt=$(python3 -c "m={resources.runtime}; print(f'{m//60:02d}:{m%60:02d}:00')")
   -l h_data={resources.mem_mb}M
   -o logs/cluster/{rule}_{wildcards}.log
 
 # Default resources (overridden per-rule in the Snakefile)
+# runtime is in minutes (Snakemake 9 requirement); converted to HH:MM:SS in the qsub command above
 default-resources:
   - mem_mb=4000
-  - runtime="1:00:00"
+  - runtime=60
 
 # Maximum number of simultaneously queued/running jobs across all rules
 jobs: 150
