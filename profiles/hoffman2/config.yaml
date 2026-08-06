@@ -1,0 +1,51 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# Snakemake profile for Hoffman2 (UCLA) — SGE scheduler
+#
+# Usage:
+#   snakemake --profile profiles/hoffman2 --jobs 150
+#
+# Requires snakemake-executor-plugin-cluster-generic:
+#   pip install snakemake-executor-plugin-cluster-generic
+# (or: conda install -c conda-forge snakemake-executor-plugin-cluster-generic)
+# ──────────────────────────────────────────────────────────────────────────────
+
+executor: cluster-generic
+
+# qsub command template.
+# Snakemake substitutes {rule}, {threads}, {resources.*}, and {wildcards.*}.
+# mem_mb is per-slot; SGE h_data is per-slot as well on Hoffman2.
+cluster-generic-submit-cmd: >-
+  qsub
+  -S /bin/bash
+  -cwd
+  -j y
+  -N smk_{rule}
+  -pe shared {threads}
+  -l h_rt={resources.runtime}
+  -l h_data={resources.mem_mb}M
+  -o logs/cluster/{rule}_{wildcards}.log
+
+# Default resources (overridden per-rule in the Snakefile)
+default-resources:
+  - mem_mb=4000
+  - runtime="1:00:00"
+
+# Maximum number of simultaneously queued/running jobs across all rules
+jobs: 150
+
+# Seconds to wait after a job finishes before Snakemake checks for output.
+# NFS on Hoffman2 can lag; 60s is conservative but safe.
+latency-wait: 60
+
+# Re-run jobs that produced incomplete output (e.g. after a preemption)
+rerun-incomplete: true
+
+# Keep going even if some jobs fail (useful for large fan-outs where
+# a few samples may be missing data)
+keep-going: false
+
+# Print shell commands before executing
+printshellcmds: true
+
+# Use conda environments defined by the `conda:` directive in each rule
+use-conda: true
